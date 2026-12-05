@@ -763,6 +763,30 @@ class index_dense_gt {
     void change_expansion_add(std::size_t n) { config_.expansion_add = n; }
     void change_expansion_search(std::size_t n) { config_.expansion_search = n; }
 
+    void ActRobustprune(float a, std::size_t p ) { typed_->ActRobustprune(a, p); } 
+    void ActAdaptivePruning(bool activo) { typed_->ActAdaptivePruning(activo); }
+
+    void segundaPasada() 
+    {
+        metric_proxy_t metric{*this};
+
+    #if USEARCH_USE_OPENMP
+    #pragma omp parallel for schedule(dynamic, 32)
+    #endif
+
+        for (std::size_t slot = 0; slot < typed_->size(); slot++)
+        {
+            int hilo = 0;
+
+    #if USEARCH_USE_OPENMP
+            hilo = omp_get_thread_num();
+    #endif
+    
+            typed_->segundaPasadaNodo(static_cast<compressed_slot_t>(slot), vectors_lookup_[slot], metric, config_.expansion_add,hilo);
+
+        }
+    }
+
     member_citerator_t cbegin() const { return typed_->cbegin(); }
     member_citerator_t cend() const { return typed_->cend(); }
     member_iterator_t begin() { return typed_->begin(); }

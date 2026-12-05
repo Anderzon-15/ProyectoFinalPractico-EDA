@@ -2487,6 +2487,10 @@ class index_gt {
     struct usearch_align_m context_t {
         top_candidates_t top_candidates{};
         top_candidates_t top_for_refine{};
+
+        top_candidates_t nodosVisitados{};
+        top_candidates_t copiaV{};
+
         next_candidates_t next_candidates{};
         visits_hash_set_t visits{};
         std::default_random_engine level_generator{};
@@ -4296,10 +4300,17 @@ class index_gt {
         metric_at&& metric, std::size_t new_slot, level_t level, context_t& context) usearch_noexcept_m {
 
         node_t new_node = node_at_(new_slot);
-        top_candidates_t& top = context.top_candidates;
+
+        top_candidates_t& top = ( level==0 && alfa >0) ?context.nodosVisitados :context.top_candidates;
+
+
         usearch_assert_m(top.size() || !require_non_empty_ak, "No candidates found");
-        candidates_view_t top_view =
-            refine_(metric, config_.connectivity, top, context, context.computed_distances_in_refines);
+       
+        
+        candidates_view_t top_view = (level==0 && alfa >0) ? podaVamanaCapa0(metric, config_.connectivity_base, top, context,static_cast<compressed_slot_t>(new_slot))
+        :refine_(metric, config_.connectivity, top, context, context.computed_distances_in_refines);
+
+       
         usearch_assert_m(top_view.size() || !require_non_empty_ak, "This would lead to isolated nodes");
 
         // Outgoing links from `new_slot`:
@@ -4358,8 +4369,12 @@ class index_gt {
 
             // Export the results:
             close_header.clear();
-            candidates_view_t top_view = refine_(metric, connectivity_max, top_for_refine, context,
-                                                 context.computed_distances_in_reverse_refines, new_slot, value);
+            
+            
+            candidates_view_t top_view = (level==0 && alfa > 0) ? podaVamanaCapa0(metric, connectivity_max, top_for_refine, context,close_slot)
+            :refine_(metric, connectivity_max, top_for_refine, context, context.computed_distances_in_reverse_refines, new_slot, value);
+            
+            
             usearch_assert_m(top_view.size(), "This would lead to isolated nodes");
             for (std::size_t idx = 0; idx != top_view.size(); idx++)
                 close_header.push_back(top_view[idx].slot);
@@ -4497,6 +4512,8 @@ class index_gt {
         next.clear();
         top.clear();
 
+        if (level == 0 && alfa > 0) context.nodosVisitados.clear();
+
         // At the very least we are going to explore the starting node and its neighbors
         if (!visits.reserve(config_.connectivity_base + 1u))
             return false;
@@ -4504,6 +4521,9 @@ class index_gt {
             return false;
         if (!next.reserve(top_limit))
             return false;
+
+        if (level == 0 && alfa > 0 && !context.nodosVisitados.reserve(tamPool)) return false;
+
 
         // Optional prefetching
         if (!is_dummy<prefetch_at>())
@@ -4514,6 +4534,8 @@ class index_gt {
         top.insert_reserved({radius, start_slot});
         visits.set(start_slot);
 
+        if (level == 0 && alfa > 0) context.nodosVisitados.insert({radius, start_slot}, tamPool);
+
         // The primary loop of the graph traversal
         while (!next.empty()) {
 
@@ -4522,6 +4544,8 @@ class index_gt {
                 break;
 
             next.pop();
+           
+
             context.iteration_cycles++;
 
             compressed_slot_t candidate_slot = candidacy.slot;
@@ -4547,6 +4571,9 @@ class index_gt {
                 // so we don't have to lock it.
                 // node_lock_t successor_lock = node_lock_(successor_slot);
                 distance_t successor_dist = context.measure(query, citerator_at(successor_slot), metric);
+
+                if (level == 0 && alfa > 0) context.nodosVisitados.insert({successor_dist, successor_slot},tamPool);
+
                 if (top.size() < top_limit || successor_dist < radius) {
                     // This can substantially grow our priority queue:
                     next.insert({-successor_dist, successor_slot});
@@ -4834,6 +4861,113 @@ class index_gt {
         top.shrink(submitted_count);
         return {top_data, submitted_count};
     }
+
+
+    public:
+    void ActRobustprune (float a,std::size_t p){ alfa = a; tamPool = p; }
+    void ActAdaptivePruning (bool activo) { li = activo;}
+
+
+    template <typename value_at, typename metric_at>
+    void segundaPasadaNodo(compressed_slot_t slot, value_at&& value, metric_at&& metric, std::size_t expansion, int hilo = 0)
+    {
+        context_t& context= contexts_[hilo];
+        compressed_slot_t slotMasCercano= search_for_one_(value,metric,dummy_prefetch_t{},static_cast<compressed_slot_t>(entry_slot_),max_level_, 0, context);
+        
+        search_to_insert_(value, metric,dummy_prefetch_t{},slotMasCercano,0,expansion,context);
+
+        candidates_view_t vecinosElegidos;
+        {
+            node_lock_t candado= node_lock_(slot);
+            neighbors_ref_t listVecinos= neighbors_(node_at_(slot),0);
+
+            for(std::size_t i= 0; i != listVecinos.size();i++)
+                context.nodosVisitados.insert({context.measure(value, citerator_at(listVecinos[i]), metric),listVecinos[i]}, tamPool);
+
+            vecinosElegidos= podaVamanaCapa0(metric, config_.connectivity_base, context.nodosVisitados, context, slot);
+            listVecinos.clear();
+
+            for(std::size_t i= 0; i != vecinosElegidos.size();i++)
+                listVecinos.push_back(vecinosElegidos[i].slot);
+        }
+
+        form_reverse_links_(metric,slot,vecinosElegidos,value, 0, context);
+    }
+
+
+
+
+
+    private: 
+    float alfa = 0;
+    std::size_t tamPool = 0;
+    bool li=0;
+
+    template <typename metric_at>
+    candidates_view_t robustprune(metric_at&& metric, std::size_t R,top_candidates_t& top, context_t& context, compressed_slot_t p, float alfaPoda){
+
+        candidate_t* top_data = top.data();
+        std::size_t finV = 0;
+        for (std::size_t i = 0; i != top.size(); i++){
+            if (top_data[i].slot != p) {
+            top_data[finV] = top_data[i];
+            finV++;
+            }   
+        }    
+
+        distance_t alfa2 = alfaPoda * alfaPoda;
+
+        std::size_t numElegidos = 0;
+        while (numElegidos < finV) {
+            candidate_t pE = top_data[numElegidos];
+            numElegidos++;
+
+            if (numElegidos == R) break;
+            
+            std::size_t nuevoFin = numElegidos;
+            for (std::size_t i = numElegidos; i != finV; i++) {
+                
+                distance_t d = context.measure(citerator_at(pE.slot), citerator_at(top_data[i].slot),metric);
+                if (alfa2 * d <= top_data[i].distance) continue; 
+                top_data[nuevoFin] = top_data[i];
+                nuevoFin++;
+            }
+            finV = nuevoFin;
+        }
+
+        top.shrink(numElegidos);
+        return {top_data, numElegidos};
+    }
+    
+    template <typename metric_at>
+    candidates_view_t adaptivePruning(metric_at&& metric, std::size_t R, top_candidates_t& top, context_t&context,compressed_slot_t p) {
+        float alfa0 = 1, incrementoAlfa = 0.05, alfaMax = 1.6;
+        
+        context.copiaV.reserve(top.size());
+        float a = alfa0;
+        std::size_t cantS = 0;
+        while (cantS < R / 2 && a <= alfaMax) {
+            context.copiaV.clear();
+            for (std::size_t i = 0; i != top.size(); i++){
+                context.copiaV.insert_reserved(candidate_t{top.data()[i]});
+            }
+            cantS = robustprune(metric, R, context.copiaV, context, p, a).size();
+            a += incrementoAlfa;
+        }
+
+        top.clear();
+        for (std::size_t i = 0; i != context.copiaV.size(); i++)
+            top.insert_reserved(candidate_t{context.copiaV.data()[i]});
+
+        return {top.data(), top.size()};
+    }
+
+    template <typename metric_at>
+    candidates_view_t podaVamanaCapa0(metric_at&& metric, std::size_t R, top_candidates_t& top, context_t& context, compressed_slot_t p) {
+        if (li) return adaptivePruning(metric, R, top, context, p);
+        return robustprune(metric, R, top, context, p, alfa);
+    }
+
 };
 
 struct join_result_t {

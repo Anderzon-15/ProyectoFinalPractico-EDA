@@ -384,9 +384,9 @@ void search_many( //
 }
 
 template <typename dataset_at, typename index_at> //
-static void single_shot(dataset_at& dataset, index_at& index, bool construct = true, bool bench_join = false) {
+static void single_shot(dataset_at& dataset, index_at& index, bool construct = true, bool bench_join = false,std::size_t k=50, std::size_t numConsultas= 0,float alfa2daPass= 0, bool podaAdaptativa= false, int consultaElegida= -1) {
     using distance_t = typename index_at::distance_t;
-
+    
     std::printf("\n");
     std::printf("------------\n");
     if (construct) {
@@ -394,29 +394,88 @@ static void single_shot(dataset_at& dataset, index_at& index, bool construct = t
         std::vector<default_key_t> ids(dataset.vectors_count());
         for (std::size_t i = 0; i < dataset.vectors_count(); ++i)
             ids[i] = static_cast<default_key_t>(dataset.vector_id(i));
+
+        auto ini = std::chrono::high_resolution_clock::now();
         index_many(index, dataset.vectors_count(), ids.data(), dataset.vector(0), dataset.dimensions());
+        auto fin = std::chrono::high_resolution_clock::now();
+        double segsIndex = std::chrono::duration<double>(fin - ini).count();
+        std::printf("Tiempo de indexado: %.2f s\n", segsIndex);
+        std::printf("Tiempo de indexado: %.2f min\n",  segsIndex / 60);
+
+        if( alfa2daPass > 0){
+            index.ActRobustprune(alfa2daPass,500);
+            if (podaAdaptativa) index.ActAdaptivePruning(true);
+            auto ini = std::chrono::high_resolution_clock::now();
+            index.segundaPasada();
+            auto fin = std::chrono::high_resolution_clock::now();
+            double segs2daPass = std::chrono::duration<double>(fin - ini).count();
+            std::printf("Tiempo de segunda pasada: %.2f s\n", segs2daPass);
+            std::printf("Tiempo de indexado total: %.2f s\n", segsIndex + segs2daPass);
+        }
     }
 
     std::size_t mem = index.memory_usage();
     std::printf("Memory usage: %.2f GB\n", mem / (1024.0 * 1024.0 * 1024.0));
 
     // Perform search, evaluate speed
-    std::vector<default_key_t> found_neighbors(dataset.queries_count() * dataset.neighborhood_size());
-    std::vector<distance_t> found_distances(dataset.queries_count() * dataset.neighborhood_size());
-    search_many(index, dataset.queries_count(), dataset.query(0), dataset.dimensions(), dataset.neighborhood_size(),
-                found_neighbors.data(), found_distances.data());
+    
+    if (numConsultas == 0 || numConsultas > dataset.queries_count()) numConsultas = dataset.queries_count();
 
-    // Evaluate search quality
-    std::size_t recall_at_1 = 0, recall_full = 0;
-    for (std::size_t i = 0; i != dataset.queries_count(); ++i) {
-        auto expected = dataset.neighborhood(i);
-        auto received = found_neighbors.data() + i * dataset.neighborhood_size();
-        recall_at_1 += expected[0] == received[0];
-        recall_full += contains(received, received + dataset.neighborhood_size(), default_key_t{expected[0]});
-    }
+    std::vector<default_key_t> found_neighbors(numConsultas* k);
+    std::vector<distance_t> found_distances(numConsultas* k);
 
-    std::printf("Recall@1 %.2f %%\n", recall_at_1 * 100.f / dataset.queries_count());
-    std::printf("Recall %.2f %%\n", recall_full * 100.f / dataset.queries_count());
+    std::size_t guardarEfElegido = index.expansion_search();
+
+    std::size_t listaEf[] = {50, 64, 100, 128, 200, 256, 512};
+    for (int i = 0; i != 7; i++) {
+        std::size_t ef = listaEf[i]; 
+        index.change_expansion_search(ef);
+        std::printf("\n-- ef: %zu\n", ef);
+
+        auto ini = std::chrono::high_resolution_clock::now();
+        search_many(index, numConsultas, dataset.query(0), dataset.dimensions(),k ,found_neighbors.data(), found_distances.data());
+        auto fin = std::chrono::high_resolution_clock::now();
+        double segsBusqueda = std::chrono::duration<double>(fin - ini).count();
+        std::printf("Tiempo promedio de consulta: %.4f ms\n", segsBusqueda * 1000 / numConsultas);
+
+        // Evaluate search quality
+        std::size_t recall_at_1 = 0, recall_full = 0,vecinosAcertados=0; 
+
+        for (std::size_t i = 0; i != numConsultas; ++i) {
+            auto expected = dataset.neighborhood(i);
+            auto received = found_neighbors.data() + i * k;
+            recall_at_1 += expected[0] == received[0];
+            recall_full += contains(received, received + k, default_key_t{expected[0]});
+
+            for(std::size_t j=0; j != k ; j++) vecinosAcertados+=contains(received, received+k,default_key_t{expected[j]});
+            
+        }
+
+        std::printf("Recall@1 %.2f %%\n", recall_at_1 * 100.f / numConsultas);
+        std::printf("Recall %.2f %%\n", recall_full * 100.f / numConsultas);
+        std::printf("Recall@%zu %.2f %%\n", k, vecinosAcertados * 100.f / (k*numConsultas));
+    }    
+    
+    if (consultaElegida >=0 && consultaElegida < (int)dataset.queries_count()){
+        index.change_expansion_search(guardarEfElegido);
+        search_many(index, 1, dataset.query(consultaElegida),dataset.dimensions(),k,found_neighbors.data(), found_distances.data());
+        auto reales= dataset.neighborhood(consultaElegida);
+        std::size_t aciertos = 0;
+        
+        std::printf("-- Consulta %d (ef: %zu)\n", consultaElegida, guardarEfElegido);
+        std::printf("%3s  %13s  %10s  %s\n", "pos", "ID encontrado", "ID real", "esta?");
+
+        for (int j = 0; j != k; j++) {
+            bool esta = contains(found_neighbors.data(), found_neighbors.data() + k, default_key_t{reales[j]});
+            aciertos += esta;
+            std::size_t encontrado = found_neighbors[j];
+            std::printf("%3d  %13zu  %10u  %s\n", j, encontrado, reales[j], esta ? "si" : "no");
+        }
+        std::printf("Aciertos: %zu de %zu (%.2f %%)\n", aciertos, k, aciertos * 100.f / k);
+    }   
+
+
+
 
     if (!bench_join) {
         // Perform joins using maps to support non-contiguous IDs
@@ -521,6 +580,12 @@ struct args_t {
     std::string dtype_str = "f32";
     std::string metric_str = "ip";
 
+    std::size_t k = 50;
+    std::string metodo= "hnsw";
+    float alfa2daPass = 1.2;
+    std::size_t numConsultas = 0;
+    int consultaElegida= -1;
+
     metric_kind_t metric() const noexcept {
         auto parsed = metric_from_name(metric_str.c_str(), metric_str.size());
         if (!parsed)
@@ -551,7 +616,28 @@ void run_punned(dataset_at& dataset, args_t const& args, index_dense_config_t co
     std::printf("-- Hardware acceleration: %s\n", index.metric().isa_name());
     std::printf("Will benchmark in-memory\n");
 
-    single_shot(dataset, index, true, args.join);
+    
+    
+    
+    float alfa2daPass=0;
+
+    bool podaAdaptativa = false;
+    if (args.metodo == "hnsw+robustprune+adaptivepruning") podaAdaptativa = true;
+
+
+    if( args.metodo == "hnsw+robustprune" || podaAdaptativa){
+        index.ActRobustprune(1.0,500);
+        alfa2daPass = args.alfa2daPass;
+
+        if (podaAdaptativa) std::printf("--Poda de vamana con alfa 1.00 y luego adaptativo (1 a 1.60, segunda pasada), pool500\n");
+        else std::printf("--Poda de vamana con alfa 1.00 y luego %.2f (segunda pasada), pool 500\n", alfa2daPass);
+    }
+
+    single_shot(dataset, index, true, args.join, args.k, args.numConsultas, alfa2daPass, podaAdaptativa, args.consultaElegida);
+
+
+
+
     index.save(args.path_output.c_str());
 
     if (!args.view)
@@ -560,7 +646,7 @@ void run_punned(dataset_at& dataset, args_t const& args, index_dense_config_t co
 
     index_at index_view = index.fork();
     index_view.view(args.path_output.c_str());
-    single_shot(dataset, index_view, false, args.join);
+    single_shot(dataset, index_view, false, args.join,args.k,args.numConsultas);
 }
 
 template <typename index_at, typename dataset_at> //
@@ -591,7 +677,13 @@ template <typename dataset_scalar_at> void bench_with_args(args_t const& args) {
     std::printf("-- Vectors count: %zu\n", dataset.vectors_count());
     std::printf("-- Queries count: %zu\n", dataset.queries_count());
     std::printf("-- Neighbors per query: %zu\n", dataset.neighborhood_size());
-
+    std::printf("-- Vecinos pedidos por consulta(k): %zu\n",args.k);
+    std::printf("-- Metodo: %s\n", args.metodo.c_str());
+    
+    if  (args.numConsultas == 0 || args.numConsultas > dataset.queries_count()) std::printf("-- Consultas usadas: %zu\n",dataset.queries_count() );
+    else  std::printf("-- Consultas usadas: %zu\n",args.numConsultas );
+     
+    
     index_dense_config_t config(args.connectivity, args.expansion_add, args.expansion_search);
     index_limits_t limits;
     limits.threads_add = limits.threads_search = args.threads;
@@ -631,6 +723,13 @@ int main(int argc, char** argv) {
         (option("-b", "--big").set(args.big)).doc("Will switch to uint40_t for neighbors lists with over 4B entries"),
         (option("-j", "--threads") & value("integer", args.threads)).doc("Uses all available cores by default"),
         (option("-c", "--connectivity") & value("integer", args.connectivity)).doc("Index granularity"),
+        
+        (option("-k") & value("integer",args.k)).doc("Vecinos requeridos por consulta, definido en 50 por defecto"),
+        (option("--metodo")& value("string",args.metodo)).doc("Metodo de construccion del grafo: hnsw o hnsw+robustprune o hnsw+robustprune+adaptivepruning"),
+        (option("--alfa")& value("float",args.alfa2daPass)).doc("Valor de alfa para la segunda pasada, definido en 1.2 por defecto"),
+        (option("--cons")& value("integer",args.numConsultas)).doc("Numero de consultas a usar, estan todas por defecto"),
+        (option("--verConsulta")& value("integer",args.consultaElegida)).doc("Numero de la consulta a la que se le imprimen sus vecinos"),
+
         (option("--expansion-add") & value("integer", args.expansion_add)).doc("Affects indexing depth"),
         (option("--expansion-search") & value("integer", args.expansion_search)).doc("Affects search depth"),
         (option("--rows-skip") & value("integer", args.vectors_to_skip)).doc("Number of vectors to skip"),
@@ -651,6 +750,9 @@ int main(int argc, char** argv) {
         std::cout << make_man_page(cli, argv[0]);
         exit(0);
     }
+
+    if (args.metodo != "hnsw" && args.metodo != "hnsw+robustprune" && args.metodo != "hnsw+robustprune+adaptivepruning" ) {std::cerr<<"Digite bien el nombre del metodo que quiere aplicar\n"; exit(1);}
+
 
 #if USEARCH_USE_OPENMP
     // Instead of relying on `multithreaded` from "index_dense.hpp" we will use OpenMP

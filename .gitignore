@@ -101,3 +101,8 @@ csharp/packages
 *.out
 *.app
 
+# Proyecto EDA: archivos que no se suben
+*.hdf5
+/build_hilos
+/resultados
+resultado_original.txt
